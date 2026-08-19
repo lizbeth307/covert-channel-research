@@ -1,85 +1,90 @@
 """
-bob.py — ПРИЙМАЧ. Слухає UDP, збирає 500k-океан(и), деспредингом за спільним
+bob.py — ПРИЙМАЧ через публічне дзеркало (пара до alice.py / eternal_engine).
+Забирає океан шуму з jsonblob за REFLECTION ID, деспредингом за спільним
 резонансним ключем відновлює повідомлення й перевіряє CRC.
 
-Запуск (спершу запусти Bob, потім Alice):
-    python bob.py [--host 0.0.0.0] [--port 5005] [--password PW] [--expect N]
---expect N: усереднити N океанів (Alice має слати з --repeat N) — глибший стелс.
+Запуск (Alice вже крутиться і видала REFLECTION ID):
+    python bob.py <REFLECTION_ID> [--password PW] [--expect N] [--relay URL]
+--expect N: усереднити N океанів (Alice має крутитися >=N циклів) — глибший стелс.
 """
 import argparse
-import socket
-import struct
 import sys
+import time
 
 import numpy as np
 
 import covert
-
-CHUNK = 1000
-MAGIC_HDR, MAGIC_DAT, MAGIC_FIN = b"CVRH", b"CVRD", b"CVRF"
+import relay
 
 
-def receive_one_ocean(sock: socket.socket) -> np.ndarray | None:
-    """Зібрати рівно один океан: чекає HDR, потім DAT-пакети, завершує на FIN/повноті."""
-    ocean = None
-    num_chunks = ocean_size = None
-    got = set()
-    while True:
-        try:
-            data, _ = sock.recvfrom(1 << 16)
-        except socket.timeout:
-            return ocean if (ocean is not None and num_chunks and len(got) == num_chunks) else None
-        tag = data[:4]
-        if tag == MAGIC_HDR:
-            num_chunks, ocean_size = struct.unpack("!II", data[4:12])
-            if ocean is None:
-                ocean = np.zeros(ocean_size, dtype=float)
-                print(f"[BOB] Заголовок: {num_chunks} пакетів, океан {ocean_size}. Ловлю...")
-        elif tag == MAGIC_DAT and ocean is not None:
-            cid = struct.unpack("!I", data[4:8])[0]
-            floats = struct.unpack(f"!{(len(data)-8)//8}d", data[8:])
-            ocean[cid * CHUNK:cid * CHUNK + len(floats)] = floats
-            got.add(cid)
-            if len(got) % 100 == 0:
-                print(f"    <- {len(got)}/{num_chunks}")
-        elif tag == MAGIC_FIN and ocean is not None:
-            if num_chunks and len(got) >= num_chunks:
-                return ocean
-            # інакше — чекаємо на добір втрачених пакетів до таймауту
+def fetch_ocean(blob_id, base):
+    """Забрати один океан з дзеркала. None, якщо дані порожні/невалідні."""
+    try:
+        data = relay.get(blob_id, base)
+    except Exception as e:
+        print(f"[BOB] Помилка завантаження: {e}")
+        return None
+    wave = data.get("ocean_wave")
+    if not wave:
+        return None
+    return np.array(wave, dtype=float)
 
 
-def main() -> int:
+def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=5005)
-    ap.add_argument("--password", default="MY_SECRET_PASSWORD")
-    ap.add_argument("--expect", type=int, default=1)
+    ap.add_argument("blob_id", help="REFLECTION ID від Alice")
+    ap.add_argument("--password", default="GLOBAL_RESONANCE_KEY")
+    ap.add_argument("--expect", type=int, default=1,
+                    help="скільки океанів усереднити (Alice має крутитися >=N циклів)")
+    ap.add_argument("--interval", type=float, default=3.0,
+                    help="пауза між забірками, с (дати Alice час оновити дзеркало)")
+    ap.add_argument("--relay", default=relay.DEFAULT_RELAY)
     args = ap.parse_args()
 
-    print(f"[BOB] Генерую резонансний ключ з пароля...")
+    print(f"[BOB] Генерую резонансний ключ ({covert.OCEAN_SIZE}x{covert.N_BITS}) з пароля...")
     K = covert.derive_key(args.password)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
-    sock.bind((args.host, args.port))
-    sock.settimeout(10.0)
-    print(f"[BOB] Слухаю {args.host}:{args.port}. Чекаю на океан(и)...")
+    print(f"[BOB] Забираю океан(и) з дзеркала {args.blob_id}...")
 
     oceans = []
+    prev_hash = None
+    retries = 0
+    max_retries = 30
+
     while len(oceans) < args.expect:
-        o = receive_one_ocean(sock)
-        if o is None:
-            if oceans:
+        ocean = fetch_ocean(args.blob_id, args.relay)
+        if ocean is None:
+            retries += 1
+            if retries >= max_retries:
+                print("[BOB] Забагато спроб без даних. Перевір ID і чи Alice працює.")
+                return 1
+            time.sleep(args.interval)
+            continue
+
+        cur_hash = hash(ocean.tobytes())
+        if cur_hash == prev_hash:
+            retries += 1
+            if retries >= max_retries:
                 break
-            print("[BOB] Таймаут без даних. Спробуй ще раз.")
-            return 1
-        oceans.append(o)
-        print(f"[BOB] Океан {len(oceans)}/{args.expect} зібрано.")
+            time.sleep(args.interval)
+            continue
+
+        prev_hash = cur_hash
+        retries = 0
+        oceans.append(ocean)
+        print(f"[BOB] Океан {len(oceans)}/{args.expect} забрано ({len(ocean)} float).")
+
+        if len(oceans) < args.expect:
+            time.sleep(args.interval)
+
+    if not oceans:
+        print("[BOB] Жодного океану не отримано.")
+        return 1
 
     msg = covert.recover(K, oceans if len(oceans) > 1 else oceans[0])
     print("\n=========================================")
     if msg is None:
-        print("[BOB] CRC НЕ ЗБІГСЯ — декод брудний (невірний пароль або втрати пакетів).")
+        print("[BOB] CRC НЕ ЗБІГСЯ — декод брудний (невірний пароль або пошкоджені дані).")
     else:
         print(f"[BOB] ВІДНОВЛЕНО (CRC OK): '{msg}'")
     print("=========================================")

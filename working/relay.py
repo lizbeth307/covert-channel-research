@@ -14,7 +14,11 @@ import json
 import urllib.request
 
 DEFAULT_RELAY = "https://jsonblob.com/api/jsonBlob"
-_HDRS = {"Content-Type": "application/json", "Accept": "application/json"}
+_HDRS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "User-Agent": "CovertResearch/1.0",
+}
 
 
 def create(payload: dict, base: str = DEFAULT_RELAY) -> str:
@@ -34,7 +38,7 @@ def put(blob_id: str, payload: dict, base: str = DEFAULT_RELAY) -> None:
 
 def get(blob_id: str, base: str = DEFAULT_RELAY) -> dict:
     """GET — забрати вміст blob."""
-    req = urllib.request.Request(f"{base}/{blob_id}", headers={"Accept": "application/json"})
+    req = urllib.request.Request(f"{base}/{blob_id}", headers=_HDRS)
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
 
